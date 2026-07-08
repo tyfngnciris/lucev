@@ -11,6 +11,7 @@
     "start": "next start"
   },
   "dependencies": {
+    "@aws-sdk/client-ses": "^3.658.0",
     "next": "^15.3.3",
     "nodemailer": "^6.10.1",
     "qrcode": "^1.5.4",

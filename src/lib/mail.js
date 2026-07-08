@@ -1,4 +1,5 @@
 import nodemailer from 'nodemailer';
+import * as aws from '@aws-sdk/client-ses';
 import QRCode from 'qrcode';
 import { logMail, ensureTicket } from './db';
 
@@ -6,6 +7,11 @@ const BASE_URL = process.env.BASE_URL || 'http://localhost:3000';
 const DRY_RUN = process.env.MAIL_DRY_RUN === '1';
 
 function transporter() {
+  // MAIL_PROVIDER=ses ise Amazon SES (HTTPS API) ile gönderir — SMTP portu gerekmez.
+  if (process.env.MAIL_PROVIDER === 'ses') {
+    const ses = new aws.SES({ region: process.env.AWS_REGION || 'eu-central-1' });
+    return nodemailer.createTransport({ SES: { ses, aws } });
+  }
   return nodemailer.createTransport({
     host: process.env.SMTP_HOST,
     port: Number(process.env.SMTP_PORT || 587),

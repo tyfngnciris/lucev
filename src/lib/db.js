@@ -3,14 +3,24 @@ import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 
-const dataDir = path.join(process.cwd(), 'data');
-if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
+// DB, build sırasında değil ilk kullanımda açılır (lazy init).
+// Aksi halde Next.js build işçileri aynı anda açıp "database is locked" hatası üretir.
+function getDb() {
+  if (globalThis.__lucevDb) return globalThis.__lucevDb;
 
-const db = new DatabaseSync(path.join(dataDir, 'lucev.db'));
-db.exec('PRAGMA journal_mode = WAL');
-db.exec('PRAGMA foreign_keys = ON');
+  const dataDir = path.join(process.cwd(), 'data');
+  if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
 
-db.exec(`
+  const db = new DatabaseSync(path.join(dataDir, 'lucev.db'));
+  db.exec('PRAGMA journal_mode = WAL');
+  db.exec('PRAGMA foreign_keys = ON');
+  initSchema(db);
+  globalThis.__lucevDb = db;
+  return db;
+}
+
+function initSchema(db) {
+  db.exec(`
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   name TEXT NOT NULL,
@@ -49,6 +59,7 @@ CREATE TABLE IF NOT EXISTS tickets (
   checked_in_at TEXT
 );
 `);
+}
 
 export function newToken() {
   return crypto.randomBytes(24).toString('base64url');
@@ -61,11 +72,11 @@ export function newTicketCode() {
 
 // --- Events ---
 export const createEvent = (e) =>
-  db.prepare(`INSERT INTO events (name, description, location, starts_at) VALUES (?, ?, ?, ?)`)
+  getDb().prepare(`INSERT INTO events (name, description, location, starts_at) VALUES (?, ?, ?, ?)`)
     .run(e.name, e.description || '', e.location || '', e.starts_at);
 
 export const listEvents = () =>
-  db.prepare(`
+  getDb().prepare(`
     SELECT e.*,
       (SELECT COUNT(*) FROM invitees i WHERE i.event_id = e.id) AS invitee_count,
       (SELECT COUNT(*) FROM invitees i WHERE i.event_id = e.id AND i.status='accepted') AS accepted_count,
@@ -74,18 +85,18 @@ export const listEvents = () =>
   `).all();
 
 export const getEvent = (id) =>
-  db.prepare(`SELECT * FROM events WHERE id = ?`).get(id);
+  getDb().prepare(`SELECT * FROM events WHERE id = ?`).get(id);
 
 // --- Invitees ---
 export function addInvitee(eventId, name, email) {
-  return db.prepare(
+  return getDb().prepare(
     `INSERT INTO invitees (event_id, name, email, token) VALUES (?, ?, ?, ?)
      ON CONFLICT(event_id, email) DO NOTHING`
   ).run(eventId, name.trim(), email.trim().toLowerCase(), newToken());
 }
 
 export const listInvitees = (eventId) =>
-  db.prepare(`
+  getDb().prepare(`
     SELECT i.*,
       t.code AS ticket_code, t.checked_in_at,
       (SELECT COUNT(*) FROM mail_log m WHERE m.invitee_id = i.id AND m.type='invite' AND m.status IN ('sent','dry_run')) AS invite_mail_count,
@@ -98,26 +109,26 @@ export const listInvitees = (eventId) =>
   `).all(eventId);
 
 export const getInvitee = (id) =>
-  db.prepare(`SELECT * FROM invitees WHERE id = ?`).get(id);
+  getDb().prepare(`SELECT * FROM invitees WHERE id = ?`).get(id);
 
 export const getInviteeByToken = (token) =>
-  db.prepare(`SELECT * FROM invitees WHERE token = ?`).get(token);
+  getDb().prepare(`SELECT * FROM invitees WHERE token = ?`).get(token);
 
 export function setInviteeStatus(id, status) {
-  db.prepare(`UPDATE invitees SET status = ?, responded_at = datetime('now') WHERE id = ?`)
+  getDb().prepare(`UPDATE invitees SET status = ?, responded_at = datetime('now') WHERE id = ?`)
     .run(status, id);
 }
 
 export const deleteInvitee = (id) =>
-  db.prepare(`DELETE FROM invitees WHERE id = ?`).run(id);
+  getDb().prepare(`DELETE FROM invitees WHERE id = ?`).run(id);
 
 // --- Mail log ---
 export const logMail = (inviteeId, type, status, error = null) =>
-  db.prepare(`INSERT INTO mail_log (invitee_id, type, status, error) VALUES (?, ?, ?, ?)`)
+  getDb().prepare(`INSERT INTO mail_log (invitee_id, type, status, error) VALUES (?, ?, ?, ?)`)
     .run(inviteeId, type, status, error);
 
 export const listMailLog = (eventId) =>
-  db.prepare(`
+  getDb().prepare(`
     SELECT m.*, i.name, i.email FROM mail_log m
     JOIN invitees i ON i.id = m.invitee_id
     WHERE i.event_id = ? ORDER BY m.sent_at DESC LIMIT 200
@@ -125,15 +136,15 @@ export const listMailLog = (eventId) =>
 
 // --- Tickets ---
 export function ensureTicket(inviteeId) {
-  const existing = db.prepare(`SELECT * FROM tickets WHERE invitee_id = ?`).get(inviteeId);
+  const existing = getDb().prepare(`SELECT * FROM tickets WHERE invitee_id = ?`).get(inviteeId);
   if (existing) return existing;
-  db.prepare(`INSERT INTO tickets (invitee_id, code) VALUES (?, ?)`)
+  getDb().prepare(`INSERT INTO tickets (invitee_id, code) VALUES (?, ?)`)
     .run(inviteeId, newTicketCode());
-  return db.prepare(`SELECT * FROM tickets WHERE invitee_id = ?`).get(inviteeId);
+  return getDb().prepare(`SELECT * FROM tickets WHERE invitee_id = ?`).get(inviteeId);
 }
 
 export const getTicketByCode = (code) =>
-  db.prepare(`
+  getDb().prepare(`
     SELECT t.*, i.name, i.email, i.status AS rsvp_status, e.name AS event_name, e.starts_at, e.id AS event_id
     FROM tickets t
     JOIN invitees i ON i.id = t.invitee_id
@@ -145,8 +156,8 @@ export function checkInTicket(code) {
   const t = getTicketByCode(code);
   if (!t) return { result: 'invalid' };
   if (t.checked_in_at) return { result: 'already_checked_in', ticket: t };
-  db.prepare(`UPDATE tickets SET checked_in_at = datetime('now') WHERE code = ?`).run(code);
+  getDb().prepare(`UPDATE tickets SET checked_in_at = datetime('now') WHERE code = ?`).run(code);
   return { result: 'ok', ticket: getTicketByCode(code) };
 }
 
-export default db;
+export default getDb;
